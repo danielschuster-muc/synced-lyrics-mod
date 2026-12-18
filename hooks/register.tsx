@@ -14,7 +14,7 @@ const TRANSLATE_MODEL = 'haiku'
 // and some players report their position late (Apple Music on Windows gives
 // whole seconds only), so a line shown exactly on time reads as late. Raise it
 // if lines still lag, lower it (or 0) if they come too early.
-const LYRICS_LEAD_S = 0.5
+const LYRICS_LEAD_S = 1
 
 const isBusy = atom({ plugin: 'synced-lyrics-mod', key: 'isBusy' } as const, false)
 const now = atom({ plugin: 'synced-lyrics-mod', key: 'now' } as const, null)
