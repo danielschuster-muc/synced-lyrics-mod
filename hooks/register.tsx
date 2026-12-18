@@ -88,6 +88,20 @@ while($true){
 
 const WINDOWS = 'SMTC (Windows)'
 
+// Windows PowerShell as seen from native Windows, then from WSL (Windows' PATH
+// appended, then not). The first that prints a line is kept.
+const POWERSHELLS = [
+  'powershell',
+  'powershell.exe',
+  '/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+]
+let powershellAt = 0
+
+// -EncodedCommand takes base64 of UTF-16LE, so the script needs no quoting on
+// its way through a Windows command line (or WSL's interop). The script is
+// ASCII, where UTF-16LE is each character followed by a zero byte.
+const SMTC_ENCODED = btoa(SMTC.replace(/[\s\S]/g, '$&\0'))
+
 // Latest line from the Windows child, and when it arrived.
 let stream: { stop: boolean } | null = null
 let streamTrack: Track | null = null
@@ -95,13 +109,19 @@ let streamAt = 0
 
 function startStream($: any) {
   if (stream) return
+  const exe = POWERSHELLS[powershellAt]
+  if (!exe) {
+    unavailable.add(WINDOWS)
+    return
+  }
   const run = { stop: false }
   stream = run
   void (async () => {
     let buf = ''
+    let gotLine = false
     try {
       const child = $.process.spawn({
-        argv: ['powershell', '-NoProfile', '-NonInteractive', '-Command', SMTC],
+        argv: [exe, '-NoProfile', '-NonInteractive', '-EncodedCommand', SMTC_ENCODED],
       })
       for await (const piece of child) {
         if (run.stop) break
@@ -111,15 +131,21 @@ function startStream($: any) {
         buf = lines.pop() ?? ''
         const line = lines[lines.length - 1]
         if (line === undefined) continue
+        gotLine = true
         streamTrack = parseSeconds(line.replace(/^\uFEFF/, '').replace(/\r$/, ''))
         streamAt = Date.now()
       }
     } catch {
-      // not Windows, or PowerShell is missing
+      // this PowerShell is missing (or this is not Windows or WSL)
     }
-    // The loop ending kills the child. A deliberate stop may restart later;
-    // a failure to start or a crash marks the source as unavailable.
-    if (!run.stop) unavailable.add(WINDOWS)
+    // The loop ending kills the child. A deliberate stop may restart later. A
+    // PowerShell that never printed (missing, or one without the Windows APIs,
+    // like pwsh on Linux) gives way to the next; a crash after that marks the
+    // source as unavailable.
+    if (!run.stop) {
+      if (gotLine) unavailable.add(WINDOWS)
+      else powershellAt++
+    }
     if (stream === run) {
       stream = null
       streamTrack = null
@@ -168,18 +194,21 @@ async function currentTrack($: any): Promise<Track | null> {
 
 type Lrc = { at: number; text: string }
 
+// A line may carry several timestamps ("[00:12.00][00:45.00]chorus"); lines
+// without one (metadata like "[ar:Artist]", blank lines) are skipped.
+const STAMPS = /^(?:\[\d+:\d+(?:\.\d+)?\])+/
+
 function parseLrc(text: string): Lrc[] {
-  const out: Lrc[] = []
-  for (const raw of text.split('\n')) {
-    // A line may carry several timestamps ("[00:12.00][00:45.00]chorus").
-    const m = /^((?:\[\d+:\d+(?:\.\d+)?\])+)(.*)$/.exec(raw.trim())
-    if (!m) continue
-    const line = (m[2] ?? '').trim()
-    for (const t of (m[1] ?? '').matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)) {
-      out.push({ at: Number(t[1]) * 60 + Number(t[2]), text: line })
-    }
-  }
-  return out.sort((x, y) => x.at - y.at)
+  return text
+    .split('\n')
+    .flatMap(raw => {
+      const line = raw.trim()
+      const stamps = STAMPS.exec(line)?.[0]
+      if (!stamps) return []
+      const lyric = line.slice(stamps.length).trim()
+      return [...stamps.matchAll(/(\d+):([\d.]+)/g)].map(t => ({ at: Number(t[1]) * 60 + Number(t[2]), text: lyric }))
+    })
+    .sort((x, y) => x.at - y.at)
 }
 
 let cachedKey = ''
