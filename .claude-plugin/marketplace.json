@@ -1,0 +1,6 @@
+{
+  "name": "synced-lyrics-mod",
+  "description": "A Claude Code mod that shows synced song lyrics above the prompt while Claude works.",
+  "owner": { "name": "Daniel Schuster" },
+  "plugins": [{ "name": "synced-lyrics-mod", "source": "./" }]
+}

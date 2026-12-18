@@ -1,0 +1,14 @@
+{
+  "name": "synced-lyrics-mod",
+  "version": "0.1.0",
+  "description": "Shows synced lyrics of the song playing (Apple Music, Spotify, any media player) above the prompt while Claude is working",
+  "types": "./types/index.d.ts",
+  "author": {
+    "name": "Daniel Schuster"
+  },
+  "network": {
+    "hosts": [
+      "lrclib.net"
+    ]
+  }
+}
