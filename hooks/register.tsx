@@ -93,6 +93,16 @@ while($true){
 
 const WINDOWS = 'SMTC (Windows)'
 
+// Apple Music for Windows reports "Artist — Album" as the artist and leaves the
+// album empty, and lrclib finds no song by an artist named like that. Split it
+// back apart; the first " — " is the one, as artist names rarely hold one.
+function splitAppleArtist(track: Track | null): Track | null {
+  if (!track || track.album) return track
+  const at = track.artist.indexOf(' — ')
+  if (at === -1) return track
+  return { ...track, artist: track.artist.slice(0, at), album: track.artist.slice(at + 3) }
+}
+
 // Windows PowerShell as seen from native Windows, then from WSL (Windows' PATH
 // appended, then not). The first that prints a line is kept.
 const POWERSHELLS = [
@@ -137,7 +147,7 @@ function startStream($: any) {
         const line = lines[lines.length - 1]
         if (line === undefined) continue
         gotLine = true
-        streamTrack = parseSeconds(line.replace(/^\uFEFF/, '').replace(/\r$/, ''))
+        streamTrack = splitAppleArtist(parseSeconds(line.replace(/^\uFEFF/, '').replace(/\r$/, '')))
         streamAt = Date.now()
       }
     } catch {
