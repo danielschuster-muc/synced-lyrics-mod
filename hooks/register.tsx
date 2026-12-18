@@ -10,16 +10,20 @@ import type { Now } from '../types'
 const TRANSLATE_TO = 'English'
 // The cheapest model family; any alias or model id works.
 const TRANSLATE_MODEL = 'haiku'
-// Seconds each lyric line shows before its timestamp. Reading takes a moment,
-// and some players report their position late (Apple Music on Windows gives
-// whole seconds only), so a line shown exactly on time reads as late. Raise it
-// if lines still lag, lower it (or 0) if they come too early.
-const LYRICS_LEAD_S = 1
+// Seconds each lyric line shows before its timestamp: reading takes a moment, so
+// a line shown exactly on time reads as late. Raise it if lines still lag, lower
+// it (or 0) if they come too early.
+const LYRICS_LEAD_S = 0.5
+// The same on Windows, where it is larger: Apple Music there reports whole
+// seconds only, on average half a second behind the song.
+const WINDOWS_LYRICS_LEAD_S = 1
 
 const isBusy = atom({ plugin: 'synced-lyrics-mod', key: 'isBusy' } as const, false)
 const now = atom({ plugin: 'synced-lyrics-mod', key: 'now' } as const, null)
 
 type Track = { title: string; artist: string; album: string; duration: number; position: number }
+// A track as currentTrack found it, with how far ahead of it the lyrics run
+type Playing = Track & { lead: number }
 
 // Every source prints "title<TAB>artist<TAB>album<TAB>duration(s)<TAB>position(s)"
 // while a track is playing and nothing otherwise. None may launch a player.
@@ -189,20 +193,21 @@ const sources: Source[] = [
 // Sources whose command could not be started (not installed on this OS).
 const unavailable = new Set<string>()
 
-async function currentTrack($: any): Promise<Track | null> {
+async function currentTrack($: any): Promise<Playing | null> {
   for (const src of sources) {
     if (unavailable.has(src.name)) continue
     try {
       const r = await $.process.run(src.cmd, { timeoutMs: 5000 })
       const track = src.parse(String(r.stdout ?? '').trim())
-      if (track) return track
+      if (track) return { ...track, lead: LYRICS_LEAD_S }
     } catch {
       unavailable.add(src.name)
     }
   }
   if (!unavailable.has(WINDOWS)) {
     startStream($)
-    return streamedTrack()
+    const track = streamedTrack()
+    return track && { ...track, lead: WINDOWS_LYRICS_LEAD_S }
   }
   return null
 }
@@ -344,9 +349,9 @@ async function load($: any, key: string, title: string, artist: string, album: s
 // moved on by the time that has passed since the last answer.
 const POLL_MS = 1000
 const TICK_MS = 250
-let polled: { track: Track | null; at: number } | null = null
+let polled: { track: Playing | null; at: number } | null = null
 
-async function trackNow($: any): Promise<Track | null> {
+async function trackNow($: any): Promise<Playing | null> {
   if (!polled || Date.now() - polled.at >= POLL_MS) {
     polled = { track: await currentTrack($), at: Date.now() }
   }
@@ -358,7 +363,7 @@ let inFlight = false
 async function tick($: any) {
   if (inFlight || !(await read($, isBusy))) return
   inFlight = true
-  let track: Track | null
+  let track: Playing | null
   try {
     track = await trackNow($)
   } finally {
@@ -369,7 +374,7 @@ async function tick($: any) {
   if (!(await read($, isBusy))) return
   if (!track) return publish($, null)
 
-  const { title, artist, album, duration, position } = track
+  const { title, artist, album, duration, position, lead } = track
   const key = `${artist}|${title}`
   if (key !== cachedKey) {
     cachedKey = key
@@ -393,9 +398,9 @@ async function tick($: any) {
         }
       : { translation: null, tnote: '' }
 
-  // Where the lyrics are: a little ahead of the player (LYRICS_LEAD_S), so each
+  // Where the lyrics are: a little ahead of the player (lead), so each
   // line is up in time to be read. The clock on the panel keeps the real time.
-  const p = position + LYRICS_LEAD_S
+  const p = position + lead
   let i = -1
   while (i + 1 < lyrics.length && (lyrics[i + 1]?.at ?? Infinity) <= p) i++
   const cur = lyrics[i]

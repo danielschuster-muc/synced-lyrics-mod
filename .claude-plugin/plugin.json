@@ -1,6 +1,6 @@
 {
   "name": "synced-lyrics-mod",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Shows synced lyrics of the song playing (Apple Music, Spotify, any media player) above the prompt while Claude is working",
   "types": "./types/index.d.ts",
   "author": {
