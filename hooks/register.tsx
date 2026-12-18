@@ -10,6 +10,11 @@ import type { Now } from '../types'
 const TRANSLATE_TO = 'English'
 // The cheapest model family; any alias or model id works.
 const TRANSLATE_MODEL = 'haiku'
+// Seconds each lyric line shows before its timestamp. Reading takes a moment,
+// and some players report their position late (Apple Music on Windows gives
+// whole seconds only), so a line shown exactly on time reads as late. Raise it
+// if lines still lag, lower it (or 0) if they come too early.
+const LYRICS_LEAD_S = 0.5
 
 const isBusy = atom({ plugin: 'synced-lyrics-mod', key: 'isBusy' } as const, false)
 const now = atom({ plugin: 'synced-lyrics-mod', key: 'now' } as const, null)
@@ -324,13 +329,28 @@ async function load($: any, key: string, title: string, artist: string, album: s
   }
 }
 
+// The player is asked at most once a second (on macOS and Linux each ask
+// starts a process), but the lyrics tick faster: between asks, the position is
+// moved on by the time that has passed since the last answer.
+const POLL_MS = 1000
+const TICK_MS = 250
+let polled: { track: Track | null; at: number } | null = null
+
+async function trackNow($: any): Promise<Track | null> {
+  if (!polled || Date.now() - polled.at >= POLL_MS) {
+    polled = { track: await currentTrack($), at: Date.now() }
+  }
+  const { track, at } = polled
+  return track && { ...track, position: track.position + (Date.now() - at) / 1000 }
+}
+
 let inFlight = false
 async function tick($: any) {
   if (inFlight || !(await read($, isBusy))) return
   inFlight = true
   let track: Track | null
   try {
-    track = await currentTrack($)
+    track = await trackNow($)
   } finally {
     inFlight = false
   }
@@ -363,7 +383,9 @@ async function tick($: any) {
         }
       : { translation: null, tnote: '' }
 
-  const p = position
+  // Where the lyrics are: a little ahead of the player (LYRICS_LEAD_S), so each
+  // line is up in time to be read. The clock on the panel keeps the real time.
+  const p = position + LYRICS_LEAD_S
   let i = -1
   while (i + 1 < lyrics.length && (lyrics[i + 1]?.at ?? Infinity) <= p) i++
   const cur = lyrics[i]
@@ -387,7 +409,7 @@ let isPolling = false
 function startPolling($: any) {
   if (isPolling) return
   isPolling = true
-  $.clock.every(1000, () => void tick($).catch(() => {}))
+  $.clock.every(TICK_MS, () => void tick($).catch(() => {}))
 }
 
 function clock(sec: number): string {
@@ -465,6 +487,8 @@ export const register: Register = on => {
     try {
       await update($, isBusy, () => false)
       stopStream()
+      // The next turn asks the player afresh rather than going on from this one
+      polled = null
       await publish($, null)
     } catch {
       // nothing to clean up that matters
