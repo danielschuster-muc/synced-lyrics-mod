@@ -245,8 +245,14 @@ function jsonArray(text: string): unknown[] | null {
 }
 
 async function translate($: Engine, key: string, list: Lrc[]) {
-  const idx = list.flatMap((l, i) => (l.text ? [i] : []))
-  if (idx.length === 0 || translatingKey === key) return
+  // Only lines with a letter in them: a file of nothing but ♪ (an instrumental)
+  // has nothing to translate, and the API refuses such a request.
+  const idx = list.flatMap((l, i) => (/\p{L}/u.test(l.text) ? [i] : []))
+  if (translatingKey === key) return
+  if (idx.length === 0) {
+    translationNote = 'nothing to translate'
+    return
+  }
   if (looksEnglish(list)) {
     translationNote = `already in ${TRANSLATE_TO}`
     return
