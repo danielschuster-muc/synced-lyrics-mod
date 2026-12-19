@@ -353,12 +353,14 @@ async function tick($: Engine) {
   if (lyrics.length === 0) return note('no synced lyrics')
 
   // The row is there whenever translation is on, so the band keeps its height.
-  const translated = (line: number | null) =>
-    !translateOn
-      ? null
-      : translation
-        ? line !== null && translation[line] ? `↳ ${translation[line]}` : ''
-        : translationNote || 'starting…'
+  // A break or a wordless line ("♪") has no translation: the row shows a ♪
+  // rather than going blank, and a line the model left empty shows as it is.
+  const translated = (line: number | null) => {
+    if (!translateOn) return null
+    if (!translation) return translationNote || 'starting…'
+    const text = line === null ? '' : translation[line] || lyrics?.[line]?.text || ''
+    return /\p{L}/u.test(text) ? `↳ ${text}` : '↳ ♪'
+  }
 
   const spot = spotAt(lyrics, position + track.lead)
   const next = spot.next ? { next: spot.next, isNextSung: true } : { next: progress, isNextSung: false }
