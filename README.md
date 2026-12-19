@@ -22,8 +22,7 @@ progress bar instead. The mod never launches your player.
 | Windows | Windows media controls | nothing (uses Windows PowerShell 5.1) |
 | WSL | Windows media controls of the host | nothing (calls the host's `powershell.exe`) |
 
-Developed on macOS and tested on WSL. **Linux and native Windows are untested.** Lyrics come from
-[lrclib.net](https://lrclib.net).
+Tested on macOS, Linux, Windows and WSL. Lyrics come from [lrclib.net](https://lrclib.net).
 
 ## Install
 
@@ -47,8 +46,23 @@ model are constants at the top of `hooks/register.tsx`.
 
 ## Privacy
 
-Lyrics are looked up on lrclib.net by title, artist, album and duration. With translation
-on, the lyric lines also go to your Claude provider. Nothing is stored on disk.
+Lyrics are looked up on lrclib.net by title, artist, album and duration, so lrclib sees
+what you listen to and, like any website, your IP address. With translation on, the lyric
+lines also go to your Claude provider. Nothing is stored on disk.
+
+## Development
+
+Load the mod from a clone with `claude --plugin-dir <clone>`; edits reload when a turn ends.
+Claude Code then writes the API types into `.claude-plugin/types/` (gitignored), which
+`tsconfig.json` extends, so `npx tsc -p .` type-checks the mod from then on.
+
+```
+claude plugin validate .
+claude plugin test .
+```
+
+The pure parts (parsing, finding the line, breaks) live in `hooks/lyrics.ts`, tested in
+`tests/`.
 
 ## License
 

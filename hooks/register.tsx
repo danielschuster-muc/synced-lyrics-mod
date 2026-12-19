@@ -1,12 +1,23 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { Now } from '../types'
+import {
+  bar,
+  clock,
+  type Lrc,
+  looksEnglish,
+  parseLrc,
+  parseMpris,
+  parseSeconds,
+  spotAt,
+  splitAppleArtist,
+  type Track,
+} from './lyrics'
 
-// Lyrics are translated into this language, once per song, with one small model
-// call through your Claude session (so the lyrics go to the same provider as your
-// chat). Set to '' to remove translation altogether; otherwise `/lyrics-translate`
-// switches it on and off (it starts off).
+// `/lyrics-translate` translates the lyrics into this language, once per song,
+// with one small model call through your Claude session (so the lyrics go to the
+// same provider as your chat). It starts off.
 const TRANSLATE_TO = 'English'
 // The cheapest model family; any alias or model id works.
 const TRANSLATE_MODEL = 'haiku'
@@ -17,31 +28,27 @@ const LYRICS_LEAD_S = 0.5
 // The same on Windows, where it is larger: Apple Music there reports whole
 // seconds only, on average half a second behind the song.
 const WINDOWS_LYRICS_LEAD_S = 1
+// Sent to lrclib with every lookup, as its API asks clients to say who they are.
+const USER_AGENT = 'synced-lyrics-mod (https://github.com/danielschuster-muc/synced-lyrics-mod)'
+
+type Engine = EngineInterface
 
 const isBusy = atom({ plugin: 'synced-lyrics-mod', key: 'isBusy' } as const, false)
 const now = atom({ plugin: 'synced-lyrics-mod', key: 'now' } as const, null)
 
-type Track = { title: string; artist: string; album: string; duration: number; position: number }
 // A track as currentTrack found it, with how far ahead of it the lyrics run
 type Playing = Track & { lead: number }
 
-// Every source prints "title<TAB>artist<TAB>album<TAB>duration(s)<TAB>position(s)"
-// while a track is playing and nothing otherwise. None may launch a player.
-// `isBroken` (optional) tells, from a run that started, that the source cannot
-// work in this session at all (as opposed to nothing playing right now).
+// Every source prints the playing track (see lyrics.ts for the formats) and
+// nothing otherwise. None may launch a player. `isBroken` (optional) tells,
+// from a run that exited, that the source cannot work here at all (as opposed
+// to nothing playing right now).
 type Run = { exitCode: number; stderr: string }
-type Source = { name: string; cmd: string[]; parse: (out: string) => Track | null; isBroken?: (r: Run) => boolean }
-
-const TAB = '\t'
-
-// AppleScript prints numbers with the system's decimal separator ("11,295").
-function num(text: string): number {
-  return Number(text.replace(',', '.'))
-}
-
-function parseSeconds(out: string): Track | null {
-  const [title = '', artist = '', album = '', dur = '0', pos = '0'] = out.split(TAB)
-  return title ? { title, artist, album, duration: num(dur), position: num(pos) } : null
+type Source = {
+  name: string
+  cmd: string[]
+  parse: (out: string) => Track | null
+  isBroken?: (r: Run) => boolean
 }
 
 const appleScript = (app: string, durationExpr: string) => `
@@ -56,18 +63,18 @@ if application "${app}" is running then
 end if
 return ""`
 
-// Linux (and anything speaking MPRIS: Spotify, browsers, VLC, ...). Needs `playerctl`.
-// Fields: status, title, artist, album, length (µs), position (µs).
+// A script naming an app that is not installed does not compile: osascript
+// exits with error -2741 (in any system language), every time.
+const appNotInstalled = (r: Run) =>
+  r.exitCode !== 0 && r.stderr.includes('(-2741)')
+
+// Linux (and anything speaking MPRIS: Spotify, browsers, VLC, ...). Needs
+// `playerctl`, which exits with 1 while no player runs: that is no strike.
 const mpris: Source = {
   name: 'playerctl',
   cmd: ['playerctl', 'metadata', '--format',
-    ['{{status}}', '{{title}}', '{{artist}}', '{{album}}', '{{mpris:length}}', '{{position}}'].join(TAB)],
-  parse: out => {
-    const [status, title = '', artist = '', album = '', len = '0', pos = '0'] = out.split(TAB)
-    return status === 'Playing' && title
-      ? { title, artist, album, duration: Number(len) / 1e6, position: Number(pos) / 1e6 }
-      : null
-  },
+    ['{{status}}', '{{title}}', '{{artist}}', '{{album}}', '{{mpris:length}}', '{{position}}'].join('\t')],
+  parse: parseMpris,
   // No D-Bus to reach players on (WSL, containers, SSH sessions): playerctl
   // says it cannot connect, or (2.0.x without a system bus) crashes.
   isBroken: r => /could not connect/i.test(r.stderr) || r.exitCode >= 128,
@@ -103,16 +110,6 @@ while($true){
 
 const WINDOWS = 'SMTC (Windows)'
 
-// Apple Music for Windows reports "Artist — Album" as the artist and leaves the
-// album empty, and lrclib finds no song by an artist named like that. Split it
-// back apart; the first " — " is the one, as artist names rarely hold one.
-function splitAppleArtist(track: Track | null): Track | null {
-  if (!track || track.album) return track
-  const at = track.artist.indexOf(' — ')
-  if (at === -1) return track
-  return { ...track, artist: track.artist.slice(0, at), album: track.artist.slice(at + 3) }
-}
-
 // Windows PowerShell as seen from native Windows, then from WSL (Windows' PATH
 // appended, then not). The first that prints a line is kept.
 const POWERSHELLS = [
@@ -132,7 +129,7 @@ let stream: { stop: boolean } | null = null
 let streamTrack: Track | null = null
 let streamAt = 0
 
-function startStream($: any) {
+function startStream($: Engine) {
   if (stream) return
   const exe = POWERSHELLS[powershellAt]
   if (!exe) {
@@ -191,34 +188,49 @@ function streamedTrack(): Track | null {
 }
 
 const sources: Source[] = [
-  { name: 'Music (macOS)', cmd: ['osascript', '-e', appleScript('Music', 'duration of t')], parse: parseSeconds },
-  { name: 'Spotify (macOS)', cmd: ['osascript', '-e', appleScript('Spotify', '(duration of t) / 1000')], parse: parseSeconds },
+  {
+    name: 'Music (macOS)',
+    cmd: ['osascript', '-e', appleScript('Music', 'duration of t')],
+    parse: parseSeconds,
+    isBroken: appNotInstalled,
+  },
+  {
+    name: 'Spotify (macOS)',
+    cmd: ['osascript', '-e', appleScript('Spotify', '(duration of t) / 1000')],
+    parse: parseSeconds,
+    isBroken: appNotInstalled,
+  },
   mpris,
 ]
 
-// Sources whose command could not be started (not installed on this OS), or
-// that said they cannot work here several times in a row.
+// Sources that cannot work on this computer: skipped from then on.
 const unavailable = new Set<string>()
-// How many runs in a row each source reported itself broken.
+// Strikes in a row per source: a run that said it is broken, could not start
+// (not installed) or timed out. Three switch the source off for the session;
+// a run that worked resets the count, so a player that hung once stays.
 const STRIKES_TO_GIVE_UP = 3
 const strikes = new Map<string, number>()
 
-async function currentTrack($: any): Promise<Playing | null> {
+function strike(name: string) {
+  const n = (strikes.get(name) ?? 0) + 1
+  strikes.set(name, n)
+  if (n >= STRIKES_TO_GIVE_UP) unavailable.add(name)
+}
+
+async function currentTrack($: Engine): Promise<Playing | null> {
   for (const src of sources) {
     if (unavailable.has(src.name)) continue
     try {
       const r = await $.process.run(src.cmd, { timeoutMs: 5000 })
-      if (src.isBroken?.({ exitCode: Number(r.exitCode), stderr: String(r.stderr ?? '') })) {
-        const n = (strikes.get(src.name) ?? 0) + 1
-        strikes.set(src.name, n)
-        if (n >= STRIKES_TO_GIVE_UP) unavailable.add(src.name)
+      if (src.isBroken?.(r)) {
+        strike(src.name)
         continue
       }
       strikes.delete(src.name)
-      const track = src.parse(String(r.stdout ?? '').trim())
+      const track = src.parse(r.stdout.trim())
       if (track) return { ...track, lead: LYRICS_LEAD_S }
     } catch {
-      unavailable.add(src.name)
+      strike(src.name)
     }
   }
   if (!unavailable.has(WINDOWS)) {
@@ -227,25 +239,6 @@ async function currentTrack($: any): Promise<Playing | null> {
     return track && { ...track, lead: WINDOWS_LYRICS_LEAD_S }
   }
   return null
-}
-
-type Lrc = { at: number; text: string }
-
-// A line may carry several timestamps ("[00:12.00][00:45.00]chorus"); lines
-// without one (metadata like "[ar:Artist]", blank lines) are skipped.
-const STAMPS = /^(?:\[\d+:\d+(?:\.\d+)?\])+/
-
-function parseLrc(text: string): Lrc[] {
-  return text
-    .split('\n')
-    .flatMap(raw => {
-      const line = raw.trim()
-      const stamps = STAMPS.exec(line)?.[0]
-      if (!stamps) return []
-      const lyric = line.slice(stamps.length).trim()
-      return [...stamps.matchAll(/(\d+):([\d.]+)/g)].map(t => ({ at: Number(t[1]) * 60 + Number(t[2]), text: lyric }))
-    })
-    .sort((x, y) => x.at - y.at)
 }
 
 let cachedKey = ''
@@ -258,36 +251,27 @@ let translation: string[] | null = null
 let translationNote = ''
 let last = ''
 
-async function publish($: any, value: Now | null) {
+async function publish($: Engine, value: Now | null) {
   const json = JSON.stringify(value)
   if (json === last) return
   last = json
   await update($, now, () => value)
 }
 
-// Cheap pre-check so plainly English songs never reach the model: the share of
-// words that are common, English-only function words. Words that also mean
-// something in German, Spanish, French or Italian (in, an, so, die, me, no, a, i,
-// on, was...) are left out on purpose.
-const ENGLISH = new Set(
-  `the and you to my is it that of your with for be are but all we not this just they what when if can will got like
-  don't i'm i'll it's that's you're can't gonna wanna baby love know`.split(/\s+/),
-)
-function looksEnglish(list: Lrc[]): boolean {
-  const words = list
-    .map(l => l.text)
-    .join(' ')
-    .toLowerCase()
-    .replace(/[’‘]/g, "'")
-    .match(/[a-z']+/g)
-  if (!words || words.length < 20) return false
-  return words.filter(w => ENGLISH.has(w)).length / words.length >= 0.25
+// The first JSON array in a model's reply, or null.
+function jsonArray(text: string): unknown[] | null {
+  try {
+    const arr: unknown = JSON.parse(/\[[\s\S]*\]/.exec(text)?.[0] ?? '')
+    return Array.isArray(arr) ? arr : null
+  } catch {
+    return null
+  }
 }
 
 // The song whose translation call is in flight, so a quick off/on does not pay twice.
 let translatingKey = ''
 
-async function translate($: any, key: string, list: Lrc[]) {
+async function translate($: Engine, key: string, list: Lrc[]) {
   const idx = list.flatMap((l, i) => (l.text ? [i] : []))
   if (idx.length === 0 || translatingKey === key) return
   if (looksEnglish(list)) {
@@ -313,23 +297,23 @@ async function translate($: any, key: string, list: Lrc[]) {
     })
     if (key !== cachedKey || !translateOn) return
     if (!r.isAnswered) {
-      return fail(r.reason === 'aborted' ? 'timed out after 60 s' : [r.reason, r.status, r.error].filter(x => x != null).join(' '))
+      return fail(
+        r.reason === 'aborted'
+          ? 'timed out after 60 s'
+          : r.reason === 'api-error'
+            ? [r.reason, r.status, r.error].filter(x => x != null).join(' ')
+            : r.reason,
+      )
     }
-    const m = /\[[\s\S]*\]/.exec(r.text)
-    let arr: unknown
-    try {
-      arr = m ? JSON.parse(m[0]) : null
-    } catch {
-      return fail('unreadable reply')
-    }
-    if (!Array.isArray(arr)) return fail('unreadable reply')
+    const arr = jsonArray(r.text)
+    if (!arr) return fail('unreadable reply')
     if (arr.length === 0) {
       translationNote = `already in ${TRANSLATE_TO}`
       return
     }
     if (arr.length !== idx.length) return fail(`${arr.length} lines back, ${idx.length} sent`)
     const out = list.map(() => '')
-    idx.forEach((lineNo, k) => { out[lineNo] = String(arr[k] ?? '') })
+    idx.forEach((line, k) => { out[line] = String(arr[k] ?? '') })
     translation = out
   } catch (err) {
     fail(String(err instanceof Error ? err.message : err).slice(0, 80))
@@ -338,16 +322,18 @@ async function translate($: any, key: string, list: Lrc[]) {
   }
 }
 
-async function load($: any, key: string, title: string, artist: string, album: string, duration: number) {
+async function load($: Engine, key: string, title: string, artist: string, album: string, duration: number) {
   try {
     const q = (p: Record<string, string>) =>
       Object.entries(p).map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&')
+    const headers = { 'User-Agent': USER_AGENT }
     let res = await $.http.fetch(
       `https://lrclib.net/api/get?${q({ track_name: title, artist_name: artist, album_name: album, duration: String(Math.round(duration)) })}`,
+      { headers },
     )
     let data: any = res.ok ? JSON.parse(res.text) : null
     if (!data?.syncedLyrics) {
-      res = await $.http.fetch(`https://lrclib.net/api/search?${q({ track_name: title, artist_name: artist })}`)
+      res = await $.http.fetch(`https://lrclib.net/api/search?${q({ track_name: title, artist_name: artist })}`, { headers })
       const list: any[] = res.ok ? JSON.parse(res.text) : []
       // Only a result of about the same length: a cover or live cut has other timing.
       data = list.find(x => x.syncedLyrics && (!(duration > 0) || Math.abs((x.duration ?? 0) - duration) <= 5)) ?? null
@@ -368,7 +354,7 @@ const POLL_MS = 1000
 const TICK_MS = 250
 let polled: { track: Playing | null; at: number } | null = null
 
-async function trackNow($: any): Promise<Playing | null> {
+async function trackNow($: Engine): Promise<Playing | null> {
   if (!polled || Date.now() - polled.at >= POLL_MS) {
     polled = { track: await currentTrack($), at: Date.now() }
   }
@@ -377,7 +363,7 @@ async function trackNow($: any): Promise<Playing | null> {
 }
 
 let inFlight = false
-async function tick($: any) {
+async function tick($: Engine) {
   if (inFlight || !(await read($, isBusy))) return
   inFlight = true
   let track: Playing | null
@@ -402,8 +388,10 @@ async function tick($: any) {
   }
 
   const base = { title, artist, position: Math.floor(position), duration: Math.round(duration) }
-  if (lyrics === null) return publish($, { ...base, kind: 'info', text: 'looking up lyrics…', next: '', until: 0, translation: null, tnote: '' })
-  if (lyrics.length === 0) return publish($, { ...base, kind: 'info', text: 'no synced lyrics', next: '', until: 0, translation: null, tnote: '' })
+  const info = (text: string) =>
+    publish($, { ...base, kind: 'info', text, next: '', until: 0, translation: null, tnote: '' })
+  if (lyrics === null) return info('looking up lyrics…')
+  if (lyrics.length === 0) return info('no synced lyrics')
 
   // The translation row: present whenever translation is on, so the panel does not
   // change height; it carries the translated line, or what is going on instead.
@@ -417,45 +405,15 @@ async function tick($: any) {
 
   // Where the lyrics are: a little ahead of the player (lead), so each
   // line is up in time to be read. The clock on the panel keeps the real time.
-  const p = position + lead
-  let i = -1
-  while (i + 1 < lyrics.length && (lyrics[i + 1]?.at ?? Infinity) <= p) i++
-  const cur = lyrics[i]
-  // The next line that is actually sung (blank LRC lines only mark breaks).
-  const following = lyrics.slice(i + 1).find(x => x.text)
-  const next = following?.text ?? ''
-  const curAt = cur?.at ?? 0
-
-  // Nobody is singing: the intro, a blank LRC line, or a long hold between two
-  // lines that the file does not mark as a break.
-  const isBreak =
-    !cur?.text || (p - curAt > 8 && (!following || (following.at - p > 3 && following.at - curAt > 14)))
-  if (isBreak) {
-    const until = following ? Math.ceil(following.at - p) : 0
-    return publish($, { ...base, kind: 'break', text: 'instrumental', next, until, ...tr(null) })
+  const spot = spotAt(lyrics, position + lead)
+  if (spot.kind === 'break') {
+    return publish($, { ...base, kind: 'break', text: 'instrumental', next: spot.next, until: spot.until, ...tr(null) })
   }
-  return publish($, { ...base, kind: 'lyric', text: cur?.text ?? '', next, until: 0, ...tr(i) })
-}
-
-let isPolling = false
-function startPolling($: any) {
-  if (isPolling) return
-  isPolling = true
-  $.clock.every(TICK_MS, () => void tick($).catch(() => {}))
-}
-
-function clock(sec: number): string {
-  const s = Math.max(0, Math.floor(sec))
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
-}
-
-function bar(position: number, duration: number, width = 24): string {
-  const filled = Math.max(0, Math.min(width, Math.round((position / duration) * width)))
-  return '━'.repeat(Math.max(0, filled - 1)) + (filled > 0 ? '╸' : '') + '─'.repeat(width - filled)
+  return publish($, { ...base, kind: 'lyric', text: spot.text, next: spot.next, until: 0, ...tr(spot.line) })
 }
 
 // Used by `/lyrics-translate`. No `to` flips it.
-function setTranslate($: any, to?: boolean): boolean {
+function setTranslate($: Engine, to?: boolean): boolean {
   translateOn = to ?? !translateOn
   if (!translateOn) {
     translation = null
@@ -464,10 +422,14 @@ function setTranslate($: any, to?: boolean): boolean {
   return translateOn
 }
 
-let commandReady = false
-async function ensureCommand($: any) {
-  if (commandReady) return
-  commandReady = true
+// Starts the polling and registers /lyrics-translate, once. Called from
+// session.start and again from prompt.submit, because session.start does not
+// fire when the mod is hot-loaded into a running session.
+let started = false
+async function start($: Engine) {
+  if (started) return
+  started = true
+  $.clock.every(TICK_MS, () => void tick($).catch(() => {}))
   try {
     await $.command.register({
       name: 'lyrics-translate',
@@ -476,29 +438,21 @@ async function ensureCommand($: any) {
       immediate: true,
     })
   } catch {
-    commandReady = false
+    // the panel works without the command
   }
 }
 
 export const register: Register = on => {
   // The mod's own work in these hooks must never get in the way of the session, so
-  // each is guarded and always reaches next(e). Polling and the command start lazily
-  // here and in prompt.submit too, because session.start does not fire when the mod
-  // is hot-loaded into a running session.
+  // each is guarded and always reaches next(e).
   on('session.start', async ($, e, next) => {
-    try {
-      startPolling($)
-      void ensureCommand($)
-    } catch {
-      // the panel just will not start
-    }
+    void start($).catch(() => {})
     return next(e)
   })
 
   on('prompt.submit', async ($, e, next) => {
     try {
-      startPolling($)
-      void ensureCommand($)
+      void start($).catch(() => {})
       await update($, isBusy, () => true)
       void tick($).catch(() => {})
     } catch {
@@ -509,7 +463,6 @@ export const register: Register = on => {
 
   // /lyrics-translate [on|off]: no argument flips it.
   on('command.run', { command: 'lyrics-translate' }, async ($, e) => {
-    if (!TRANSLATE_TO) return { text: 'Translation is switched off in the mod (TRANSLATE_TO is empty).' }
     const arg = e.args.trim().toLowerCase()
     const enabled = setTranslate($, arg === 'on' ? true : arg === 'off' ? false : undefined)
     return { text: `Lyric translation ${enabled ? `on (into ${TRANSLATE_TO})` : 'off'}.` }
