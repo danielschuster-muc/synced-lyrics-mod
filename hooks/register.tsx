@@ -27,7 +27,10 @@ type Playing = Track & { lead: number }
 
 // Every source prints "title<TAB>artist<TAB>album<TAB>duration(s)<TAB>position(s)"
 // while a track is playing and nothing otherwise. None may launch a player.
-type Source = { name: string; cmd: string[]; parse: (out: string) => Track | null }
+// `isBroken` (optional) tells, from a run that started, that the source cannot
+// work in this session at all (as opposed to nothing playing right now).
+type Run = { exitCode: number; stderr: string }
+type Source = { name: string; cmd: string[]; parse: (out: string) => Track | null; isBroken?: (r: Run) => boolean }
 
 const TAB = '\t'
 
@@ -65,6 +68,9 @@ const mpris: Source = {
       ? { title, artist, album, duration: Number(len) / 1e6, position: Number(pos) / 1e6 }
       : null
   },
+  // No D-Bus to reach players on (WSL, containers, SSH sessions): playerctl
+  // says it cannot connect, or (2.0.x without a system bus) crashes.
+  isBroken: r => /could not connect/i.test(r.stderr) || r.exitCode >= 128,
 }
 
 // Windows: System Media Transport Controls (Apple Music, Spotify, browsers, ...)
@@ -190,14 +196,25 @@ const sources: Source[] = [
   mpris,
 ]
 
-// Sources whose command could not be started (not installed on this OS).
+// Sources whose command could not be started (not installed on this OS), or
+// that said they cannot work here several times in a row.
 const unavailable = new Set<string>()
+// How many runs in a row each source reported itself broken.
+const STRIKES_TO_GIVE_UP = 3
+const strikes = new Map<string, number>()
 
 async function currentTrack($: any): Promise<Playing | null> {
   for (const src of sources) {
     if (unavailable.has(src.name)) continue
     try {
       const r = await $.process.run(src.cmd, { timeoutMs: 5000 })
+      if (src.isBroken?.({ exitCode: Number(r.exitCode), stderr: String(r.stderr ?? '') })) {
+        const n = (strikes.get(src.name) ?? 0) + 1
+        strikes.set(src.name, n)
+        if (n >= STRIKES_TO_GIVE_UP) unavailable.add(src.name)
+        continue
+      }
+      strikes.delete(src.name)
       const track = src.parse(String(r.stdout ?? '').trim())
       if (track) return { ...track, lead: LYRICS_LEAD_S }
     } catch {
