@@ -1,25 +1,21 @@
-export type Now = {
+/** What the band above the prompt shows: its rows, worked out by the tick. */
+export type Panel = {
   title: string
   artist: string
-  /** What the panel's middle row is: a sung line, an instrumental break, or a note. */
-  kind: 'lyric' | 'break' | 'info'
-  /** The sung line, "instrumental", or the note ("no synced lyrics"). */
-  text: string
-  /** The next sung line; empty when there is none. */
-  next: string
-  /** Seconds until `next` during a break; 0 when unknown. */
-  until: number
-  /** Translation of the current line; '' during a break; null when the song has none (no row is drawn). */
+  /** "1:23 / 3:45", or "1:23" when the length is unknown */
+  time: string
+  /** The sung line, or a note ("♪ instrumental · 12s", "no synced lyrics") */
+  line: string
+  isSung: boolean
+  /** The translation row while translation is on (the line, or what it is doing); null hides the row */
   translation: string | null
-  /** While translation is on but there is none for this line: progress or the reason ("translation failed: ..."). */
-  tnote: string
-  /** Playback position and track length, in seconds (length 0 = unknown). */
-  position: number
-  duration: number
+  /** The next sung line, or the progress bar */
+  next: string
+  isNextSung: boolean
 }
 
 declare module 'claude-code' {
   interface PluginState {
-    'synced-lyrics-mod': { isBusy: boolean; now: Now | null }
+    'synced-lyrics-mod': { now: Panel | null }
   }
 }
