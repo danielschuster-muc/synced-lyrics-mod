@@ -22,7 +22,7 @@ progress bar instead. The mod never launches your player.
 | Windows | Windows media controls | nothing (uses Windows PowerShell 5.1) |
 | WSL | Windows media controls of the host | nothing (calls the host's `powershell.exe`) |
 
-Developed on macOS. **Linux, Windows and WSL are untested.** Lyrics come from
+Developed on macOS and tested on WSL. **Linux and native Windows are untested.** Lyrics come from
 [lrclib.net](https://lrclib.net).
 
 ## Install
